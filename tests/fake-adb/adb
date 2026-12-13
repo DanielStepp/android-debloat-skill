@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Fake adb for the tests: plays a device whose state lives in $FAKE_DEVICE (a directory).
+#
+#   packages.tsv   pkg <TAB> system|third <TAB> state <TAB> installed <TAB> installer
+#                  state: 0 default, 1 enabled, 2 disabled, 3 disabled-user; installed: true|false (user 0)
+#   rom            "hyperos": disable-user of a system app fails like on HyperOS 3
+#   protected      packages whose disable-user fails with "Failure -1000" (one per line)
+#   home, ime, accessibility, wifi, tv_input, device_policy, owners, shared_uid, usage, model
+#                  canned answers for the matching shell commands (missing file = empty answer)
+#   props          getprop answers, lines 'name=value' (model: file 'model')
+#   role_BROWSER, role_SMS, role_DIALER  holder package of that role
+#   tv_buttons     packages that receive the remote's Input/TV buttons (one per line)
+#   offline        if present: no device
+# Side effects it records: reboots (file 'reboots'), 'adb_enabled' after settings put global adb_enabled
+# (value 0 takes the device offline, like adbd stopping on a real device).
+set -uo pipefail
+D=${FAKE_DEVICE:?FAKE_DEVICE not set}
+T=$D/packages.tsv
+f() { [[ -f $D/$1 ]] && cat "$D/$1"; return 0; }
+row() { awk -F'\t' -v p="$1" '$1 == p' "$T"; }
+set_field() {  # pkg column value
+  awk -F'\t' -v OFS='\t' -v p="$1" -v c="$2" -v v="$3" '$1 == p { $c = v } { print }' "$T" > "$T.new" && mv "$T.new" "$T"
+}
+
+if [[ ${1:-} == get-state ]]; then
+  [[ -e $D/offline ]] && { echo "error: no devices/emulators found" >&2; exit 1; }
+  echo device; exit 0
+fi
+case ${1:-} in
+  devices) echo "List of devices attached"; [[ -e $D/offline ]] || echo "FAKE0001	device"; exit 0 ;;
+  reboot)  echo x >> "$D/reboots"; exit 0 ;;
+  wait-for-device) exit 0 ;;
+esac
+[[ ${1:-} == shell ]] || { echo "fake adb: unsupported: $*" >&2; exit 1; }
+shift
+[[ -e $D/offline ]] && { echo "error: no devices/emulators found" >&2; exit 1; }
+cmd="$*"
+
+case $cmd in
+  "getprop ro.product.model") f model || true ;;
+  getprop\ *) [[ -f $D/props ]] && sed -n "s/^${cmd#getprop }=//p" "$D/props" ;;
+
+  "pm list packages"*)
+    flags=" ${cmd#pm list packages} "
+    awk -F'\t' -v fl="$flags" '
+      { sys = ($2 == "system"); dis = ($3 == 2 || $3 == 3); inst = ($4 == "true") }
+      index(fl, " -s ") && !sys { next }
+      index(fl, " -3 ") && sys  { next }
+      index(fl, " -d ") && !(dis && inst) { next }
+      !index(fl, " -u ") && !inst { next }
+      { printf "package:%s", $1; if (index(fl, " -i ")) printf "  installer=%s", $5; printf "\n" }' "$T" ;;
+
+  "pm disable-user --user 0 "*)
+    p=${cmd##* }; r=$(row "$p")
+    if [[ -z $r ]]; then echo "Error: Unknown package: $p"
+    elif grep -qx "$p" <(f protected); then
+      echo "Exception occurred while executing 'disable-user':"
+      echo "java.lang.IllegalArgumentException: Failure -1000: cannot disable $p"
+      echo "	at com.android.server.pm.PackageManagerService.setEnabledSettings(PackageManagerService.java:1)"
+    elif [[ $(f rom) == hyperos && $(cut -f2 <<<"$r") == system ]]; then
+      echo "Exception occurred while executing 'disable-user':"
+      echo "java.lang.SecurityException: Cannot disable system packages."
+      echo "	at com.android.server.pm.PackageManagerServiceImpl.shouldRestrictEnabledSettingsChange(PackageManagerServiceImpl.java:952)"
+    else set_field "$p" 3 3; echo "Package $p new state: disabled-user"; fi ;;
+
+  "pm uninstall -k --user 0 "*)
+    p=${cmd##* }
+    if [[ -n $(row "$p") ]]; then set_field "$p" 4 false; echo Success
+    else echo "Failure [DELETE_FAILED_INTERNAL_ERROR]"; fi ;;
+
+  "cmd package install-existing "*)
+    p=${cmd##* }
+    if [[ -n $(row "$p") ]]; then set_field "$p" 4 true; echo "Package $p installed for user: 0"
+    else echo "Error: Unknown package: $p"; fi ;;
+
+  "pm default-state --user 0 "*)
+    p=${cmd##* }; set_field "$p" 3 0; echo "Package $p new state: default" ;;
+  "pm enable --user 0 "* | "pm enable "*)
+    p=${cmd##* }; set_field "$p" 3 1; echo "Package $p new state: enabled" ;;
+
+  "cmd role get-role-holders android.app.role.HOME") f home | cut -d/ -f1 ;;
+  "cmd role get-role-holders android.app.role."*) f "role_${cmd##*.}" ;;
+  "cmd package resolve-activity --brief"*) echo "priority=0 preferredOrder=0 match=0x108000"; f home ;;
+  "settings get secure default_input_method") f ime || true; [[ -f $D/ime ]] || echo null ;;
+  "settings get secure enabled_accessibility_services") f accessibility || true; [[ -f $D/accessibility ]] || echo null ;;
+  "dumpsys wifi") f wifi ;;
+  "dumpsys tv_input") f tv_input ;;
+  "dumpsys device_policy") f device_policy ;;
+  "dpm list-owners") if [[ -f $D/owners ]]; then cat "$D/owners"; else echo "no owners"; fi ;;
+  "dumpsys usagestats") f usage ;;
+  "settings put global adb_enabled "*) echo "${cmd##* }" > "$D/adb_enabled"; [[ ${cmd##* } == 0 ]] && touch "$D/offline" ;;
+  "settings get global adb_enabled") if [[ -f $D/adb_enabled ]]; then cat "$D/adb_enabled"; else echo 1; fi ;;
+  "dumpsys package "*)
+    p=${cmd##* }
+    echo "Packages:"; echo "  Package [$p] (abc123):"
+    if grep -qx "$p" <(f shared_uid); then echo "    sharedUser=SharedUserSetting{1a2b android.uid.system/1000}"
+    else echo "    appId=10123"; fi
+    grep -qx "$p" <(f tv_buttons) && echo "      android.intent.action.GLOBAL_BUTTON"
+    true ;;
+  *) echo "fake adb: unsupported shell command: $cmd" >&2; exit 1 ;;
+esac
+exit 0

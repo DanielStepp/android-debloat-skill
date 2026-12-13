@@ -1,5 +1,8 @@
 # android-debloat — a Claude skill
 
+[![tests](https://github.com/DanielStepp/android-debloat-skill/actions/workflows/tests.yml/badge.svg)](https://github.com/DanielStepp/android-debloat-skill/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 **Debloat Android phones, Android TV / Google TV and Fire TV over ADB without breaking them.**
 
 Debloat lists tell you *what* can go. This skill teaches Claude *how* to do it on a device that
@@ -49,11 +52,19 @@ debloat.sh apply batch1.txt         # pm disable-user --user 0, writes batch1.tx
 debloat.sh apply --fallback-uninstall batch1.txt  # ROMs that refuse disabling (HyperOS 3)
 adb reboot
 debloat.sh verify batch1.txt        # still disabled after reboot / firmware update?
+debloat.sh ensure com.whatsapp ...  # must-haves still installed and enabled?
 debloat.sh restore batch1.txt       # undo: re-install for user 0, default state
 ```
 
 Lists: one package per line, `#` comments. Package names are validated before anything is sent
 to the device. Use `ANDROID_SERIAL=<serial or ip:port>` if several devices are connected.
+
+## Tests
+
+`tests/run.sh` runs the script against a fake `adb` (`tests/fake-adb/adb`) that plays a phone with
+launcher, keyboard, accessibility service, device admin and owner, Wi-Fi setup app, TV input, shared
+UID, a protected package and HyperOS's refusal to disable system apps. No device needed; CI runs it
+with shellcheck on every push. The script was also tested on a real HyperOS 3 / Android 16 phone.
 
 ## Safety
 

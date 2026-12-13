@@ -8,12 +8,14 @@
 #                                  --fallback-uninstall: if the ROM refuses to disable a system app
 #                                  (HyperOS), remove it for user 0 instead (data kept, restore undoes it)
 #   debloat.sh verify LIST         show which packages in LIST are NOT disabled (e.g. after reboot/update)
+#   debloat.sh ensure PKG...|LIST  must-haves: confirm each is installed for user 0 and enabled
 #   debloat.sh restore LIST        put every package in LIST back: re-install for user 0, default state
 #
 # LIST: one package per line; '#' starts a comment; blank lines ignored.
 # Target device: ANDROID_SERIAL=<serial or ip:port> if more than one is connected.
 set -euo pipefail
 
+ME=$(basename "$0")
 die() { echo "error: $*" >&2; exit 2; }
 command -v adb >/dev/null || die "adb not found (install Android platform-tools)"
 
@@ -67,7 +69,8 @@ cmd_snapshot() {
   mkdir -p "$dir"
   {
     for p in ro.product.manufacturer ro.product.model ro.product.device ro.build.version.release \
-             ro.build.version.sdk ro.build.display.id ro.build.fingerprint; do
+             ro.build.version.sdk ro.build.display.id ro.build.fingerprint \
+             ro.mi.os.version.name ro.miui.ui.version.name ro.build.version.oneui; do
       echo "$p=$(sh_ getprop "$p")"
     done
   } > "$dir/device.txt"
@@ -82,6 +85,11 @@ cmd_snapshot() {
     echo "# Accessibility";        sh_ settings get secure enabled_accessibility_services
     echo "# Device admins/owners"; admins
   } > "$dir/roles.txt"
+  local hos; hos=$(sh_ getprop ro.mi.os.version.name)
+  if [[ $hos =~ ^OS([0-9]+) ]] && [[ ${BASH_REMATCH[1]} -ge 3 ]]; then
+    echo "note: HyperOS $hos: system apps usually cannot be disabled, only removed for user 0."
+    echo "      Ask the owner up front whether that is OK (apply --fallback-uninstall)."
+  fi
   echo "snapshot written to $dir/ ($(wc -l < "$dir/system.txt") system, $(wc -l < "$dir/third-party.txt") third-party, $(wc -l < "$dir/disabled.txt") already disabled)"
 }
 
@@ -90,6 +98,8 @@ cmd_check() {
   [[ $# -gt 0 ]] || die "usage: check PKG..."
   local installers home wifi tvin policy acc ime
   installers=$(sh_ pm list packages -i -u)
+  local roles r
+  roles=$(for r in BROWSER SMS DIALER; do echo "$r $(sh_ cmd role get-role-holders android.app.role.$r)"; done)
   home=$( { sh_ cmd role get-role-holders android.app.role.HOME; \
             sh_ cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; } 2>/dev/null || true)
   wifi=$(sh_ dumpsys wifi | grep -iE 'creator(name|uid)|lastUpdateName' || true)
@@ -106,9 +116,13 @@ cmd_check() {
     local warn=0 deps info usage
     deps=$(grep -E "installer=$pkg\$" <<<"$installers" | sed 's/^package:\([^ ]*\).*/\1/' || true)
     if [[ -n $deps ]]; then
-      echo "   WARN installer/updater of $(wc -l <<<"$deps") package(s): $(head -5 <<<"$deps" | paste -sd' ')..."; warn=1
+      local n; n=$(wc -l <<<"$deps")
+      echo "   WARN installer/updater of $n package(s): $(head -5 <<<"$deps" | paste -sd' ')$([[ $n -gt 5 ]] && echo ' ...')"
+      echo "        (they get no more updates; keep it if the system updater or security app is among them)"; warn=1
     fi
     grep -qF "$pkg" <<<"$home" && { echo "   WARN holds the Home role / is the launcher"; warn=1; }
+    r=$(awk -v p="$pkg" '{ for (i = 2; i <= NF; i++) if ($i == p) print tolower($1) }' <<<"$roles")
+    [[ -n $r ]] && { echo "   WARN default $r app: install and select another one first"; warn=1; }
     grep -qF "$pkg" <<<"$wifi" && { echo "   WARN created or updated a saved Wi-Fi network"; warn=1; }
     grep -qF "$pkg" <<<"$tvin" && { echo "   WARN provides a TV input (HDMI/tuner)"; warn=1; }
     grep -qE "(^|[^A-Za-z0-9_.])${pkg//./\\.}/" <<<"$policy" && { echo "   WARN active device admin or device/profile owner"; warn=1; }
@@ -116,7 +130,8 @@ cmd_check() {
     grep -qF "$pkg" <<<"$ime" && { echo "   WARN current keyboard"; warn=1; }
     info=$(sh_ dumpsys package "$pkg")
     if grep -qE 'sharedUser=|userId=1000\b|appId=1000\b' <<<"$info"; then
-      echo "   WARN shared UID ($(grep -oE 'sharedUser=[^ ]+|userId=1000|appId=1000' <<<"$info" | head -1)): never change its permissions/app-ops"; warn=1
+      local uid; uid=$(grep -oE 'sharedUser=SharedUserSetting\{[^ ]+ [^/}]+|userId=1000|appId=1000' <<<"$info" | head -1 | sed 's/.* //')
+      echo "   WARN shared UID ($uid): never change its permissions/app-ops; disable only if clearly unneeded"; warn=1
     fi
     if grep -qiE 'TV_INPUT_BUTTON|android\.media\.tv\.TvInputService|GLOBAL_BUTTON' <<<"$info"; then
       echo "   WARN handles remote/TV buttons or is a TV input service"; warn=1
@@ -136,10 +151,12 @@ cmd_apply() {
   log="$list.undo.log"
   load_list "$list"
   echo "# $(date -Iseconds) apply $list on $(sh_ getprop ro.product.model)" >> "$log"
+  local dis; dis=$(disabled_set)
   for pkg in "${PKGS[@]}"; do
     if ! installed "$pkg" || ! installed_for_user "$pkg"; then
       echo "skip  $pkg (not installed for user 0)"; skip=$((skip+1)); continue
     fi
+    if grep -qx "$pkg" <<<"$dis"; then echo "skip  $pkg (already disabled)"; skip=$((skip+1)); continue; fi
     out=$(sh_ pm disable-user --user 0 "$pkg" || true)
     if grep -qiE 'new state: disabled' <<<"$out"; then
       echo "off   $pkg"; echo "disabled $pkg" >> "$log"; ok=$((ok+1)); continue
@@ -156,12 +173,13 @@ cmd_apply() {
     out=$(first_err "$out")
     echo "FAIL  $pkg: $out"; echo "failed $pkg: $out" >> "$log"; fail=$((fail+1))
   done
-  echo "disabled $ok, removed for user $rem, failed $fail, skipped $skip."
+  echo "disabled: $ok, removed-for-user: $rem, failed: $fail, skipped: $skip"
   if [[ $blocked -gt 0 && $fallback -eq 0 ]]; then
     echo "note: this ROM refuses to disable $blocked system app(s) (HyperOS does). Ask the owner, then rerun with"
-    echo "      $0 apply --fallback-uninstall $list   (removes them for user 0; '$0 restore $list' brings them back)"
+    echo "      $ME apply --fallback-uninstall $list   (removes them for user 0; '$ME restore $list' brings them back)"
   fi
-  echo "Now reboot and run: $0 verify $list"
+  [[ $((ok + rem)) -gt 0 ]] && echo "Now reboot and run: $ME verify $list"
+  return 0
 }
 
 cmd_verify() {
@@ -175,6 +193,23 @@ cmd_verify() {
     grep -qx "$pkg" <<<"$dis" || { echo "ENABLED  $pkg"; bad=$((bad+1)); }
   done
   [[ $bad -eq 0 ]] && echo "all listed packages are disabled or removed for user 0" || { echo "$bad package(s) active again"; return 1; }
+}
+
+cmd_ensure() {  # must-haves still there and enabled
+  need_device
+  [[ $# -gt 0 ]] || die "usage: ensure PKG... | ensure LIST"
+  local pkg dis bad=0
+  if [[ $# -eq 1 && -f $1 ]]; then load_list "$1"; else PKGS=("$@"); fi
+  dis=$(disabled_set)
+  for pkg in "${PKGS[@]}"; do
+    valid_pkg "$pkg" || die "not a package name: $pkg"
+    if ! installed "$pkg"; then echo "MISSING   $pkg (not on the device)"; bad=$((bad+1))
+    elif ! installed_for_user "$pkg"; then echo "REMOVED   $pkg (removed for user 0)"; bad=$((bad+1))
+    elif grep -qx "$pkg" <<<"$dis"; then echo "DISABLED  $pkg"; bad=$((bad+1))
+    else echo "ok        $pkg"; fi
+  done
+  [[ $bad -eq 0 ]] || { echo "$bad must-have(s) not available"; return 1; }
+  echo "all must-haves installed and enabled"
 }
 
 cmd_restore() {
@@ -198,6 +233,7 @@ case ${1:-} in
   check)    shift; cmd_check "$@" ;;
   apply)    shift; cmd_apply "$@" ;;
   verify)   shift; cmd_verify "$@" ;;
+  ensure)   shift; cmd_ensure "$@" ;;
   restore)  shift; cmd_restore "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

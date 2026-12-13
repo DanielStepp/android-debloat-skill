@@ -6,7 +6,9 @@ every candidate, because vendors rename packages between firmware versions.
 ## Installers and updaters of other apps
 - **Xiaomi / HyperOS `com.xiaomi.discover`** ("System apps updater"): looks like a promo app, but is
   the installer of ~25 system apps, including the system updater (`com.android.updater`), the
-  security center and push services. Disabling it stops their updates. Keep.
+  security center and push services. Disabling it stops their updates. Keep it when those are in its
+  installer list; if `check` shows only ordinary apps (weather, notes), it is the owner's call.
+  Not to be confused with GetApps, the Xiaomi app store: `com.xiaomi.mipicks`.
 - Vendor app stores in general (Samsung Galaxy Store, Xiaomi GetApps, Amazon Appstore
   `com.amazon.venezia` on Fire TV): check `pm list packages -i -u | grep installer=<pkg>` first.
 
@@ -30,7 +32,8 @@ every candidate, because vendors rename packages between firmware versions.
   safe, on a Fire TV Edition television it is not.
 
 ## Shared system UID (`android.uid.system`, UID 1000)
-- Some harmless-looking apps (e.g. Xiaomi App Vault `com.mi.android.globalminusscreen`, the screen
+- Some harmless-looking apps (e.g. Xiaomi App Vault, `com.mi.android.globalminusscreen` or
+  `com.mi.globalminusscreen` depending on the ROM, the screen
   recorder) run as UID 1000. Their "dangerous" permissions mean nothing, and
   `appops set --uid` on them changes the app-ops of the whole system (telephony, location,
   system UI). Never touch permissions or app-ops of UID-1000 apps. Disabling is a separate question.
