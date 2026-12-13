@@ -46,9 +46,10 @@ Then just ask, e.g. *"Debloat the Fire TV stick at 192.168.1.50, keep YouTube an
 debloat.sh snapshot                 # device info + package lists into a new folder
 debloat.sh check com.vendor.app ... # dependency warnings per package
 debloat.sh apply batch1.txt         # pm disable-user --user 0, writes batch1.txt.undo.log
+debloat.sh apply --fallback-uninstall batch1.txt  # ROMs that refuse disabling (HyperOS 3)
 adb reboot
 debloat.sh verify batch1.txt        # still disabled after reboot / firmware update?
-debloat.sh restore batch1.txt       # undo
+debloat.sh restore batch1.txt       # undo: re-install for user 0, default state
 ```
 
 Lists: one package per line, `#` comments. Package names are validated before anything is sent
@@ -56,7 +57,9 @@ to the device. Use `ANDROID_SERIAL=<serial or ip:port>` if several devices are c
 
 ## Safety
 
-- Nothing is uninstalled by the script; `disable-user` is reversible with `pm enable`.
+- By default nothing is uninstalled: `disable-user` is reversible. Only with `--fallback-uninstall`
+  (for ROMs such as HyperOS 3 that refuse to disable system apps) are packages removed for user 0,
+  with their data kept; `restore` re-installs them and resets them to their default state.
 - No root, no `/system` changes, no `pm clear`, no permission or app-op changes.
 - Network ADB is a passwordless shell for anyone who can reach port 5555 with an authorized key:
   the skill turns it off at the end.

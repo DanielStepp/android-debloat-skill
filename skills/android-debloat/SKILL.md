@@ -10,9 +10,12 @@ Speed matters less than not breaking a device that belongs to someone who cannot
 
 ## Ground rules
 
-1. **Disable, don't uninstall.** Default to `pm disable-user --user 0 <pkg>`. Undo: `pm enable <pkg>`.
+1. **Disable, don't uninstall.** Default to `pm disable-user --user 0 <pkg>`. Undo:
+   `pm default-state --user 0 <pkg>` (older Android: `pm enable <pkg>`).
    Use `pm uninstall -k --user 0 <pkg>` only if disabling is refused and the owner agrees; undo with
    `cmd package install-existing <pkg>`. Never touch `/system` or root.
+   HyperOS 3 (Android 16) refuses `disable-user` for **every** system app ("Cannot disable system
+   packages"), so there removing for user 0 is the only way: `apply --fallback-uninstall`, after asking.
 2. **Snapshot first.** Run `scripts/debloat.sh snapshot` before any change and keep the folder.
 3. **Ask the owner what they use.** "Not needed" is their call. Check real usage too (step 2) —
    people forget they use the voice button or casting.
@@ -55,7 +58,8 @@ Speed matters less than not breaking a device that belongs to someone who cannot
 | Does it provide a **TV input** or receive the remote's **input/TV buttons**? | HDMI/tuner inputs or the remote's Input key stop working. |
 | **sharedUserId / UID 1000** (`android.uid.system`)? | Never change permissions or app-ops of such apps: `appops --uid` hits the whole system. |
 | Is it a **device admin, accessibility service, keyboard, or default SMS/dialer**? | Disabling breaks the feature or locks the owner out. |
-| Is it **protected** (disable fails, e.g. `Failure -1000`, "Cannot disable")? | Leave it; don't escalate to uninstall just to win. |
+| Is it **protected** (disable fails for this one package, e.g. `Failure -1000`)? | Leave it; don't escalate to uninstall just to win. |
+| Does the ROM refuse **all** system apps ("Cannot disable system packages", HyperOS)? | That is ROM policy, not protection. With the owner's OK use `apply --fallback-uninstall` (removes for user 0, data kept, `restore` undoes it). |
 
 ### 4. Apply in batches
 
@@ -65,7 +69,9 @@ adb reboot
 scripts/debloat.sh verify batch1.txt    # are they still disabled after reboot?
 ```
 
-`apply` writes an undo log next to the list. Firmware updates can re-enable packages: `verify`
+`apply` writes an undo log next to the list. If it reports that the ROM refuses to disable system
+apps, ask the owner, then run `apply --fallback-uninstall batch1.txt`. `verify` counts both
+disabled and removed-for-user packages as off. Firmware updates can re-enable packages: `verify`
 again after an update.
 
 ### 5. Test what the owner actually uses
@@ -103,7 +109,8 @@ key — never leave it open on a shared Wi-Fi, and prefer a VPN (e.g. Tailscale)
   A device without a Google account gets no Play updates: offer Aurora Store or F-Droid instead.
 - **Phones (Xiaomi/HyperOS, Samsung, …):** conservative by default. Vendor app stores are often
   updaters of system components — check the installer map. Prefer leaving dialer, messages,
-  camera, security center and updater alone.
+  camera, security center and updater alone. HyperOS 3 only allows removing system apps for user 0
+  (see ground rule 1); `check` reports packages that are already removed.
 
 ## What not to do
 

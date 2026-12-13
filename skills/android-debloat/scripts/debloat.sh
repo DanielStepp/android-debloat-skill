@@ -3,9 +3,12 @@
 #
 #   debloat.sh snapshot [DIR]      save device info + package lists (do this first)
 #   debloat.sh check PKG...        dependency checks before disabling
-#   debloat.sh apply LIST          disable every package in LIST for user 0, write LIST.undo.log
+#   debloat.sh apply [--fallback-uninstall] LIST
+#                                  disable every package in LIST for user 0, write LIST.undo.log;
+#                                  --fallback-uninstall: if the ROM refuses to disable a system app
+#                                  (HyperOS), remove it for user 0 instead (data kept, restore undoes it)
 #   debloat.sh verify LIST         show which packages in LIST are NOT disabled (e.g. after reboot/update)
-#   debloat.sh restore LIST        re-enable (or re-install for user 0) every package in LIST
+#   debloat.sh restore LIST        put every package in LIST back: re-install for user 0, default state
 #
 # LIST: one package per line; '#' starts a comment; blank lines ignored.
 # Target device: ANDROID_SERIAL=<serial or ip:port> if more than one is connected.
@@ -17,6 +20,18 @@ command -v adb >/dev/null || die "adb not found (install Android platform-tools)
 # adb output, CR stripped; never fails (callers inspect the text). Capture before grepping:
 # 'adb | grep -q' under pipefail would report SIGPIPE as failure.
 sh_() { local out; out=$(adb shell "$@" 2>&1) || true; printf '%s\n' "${out//$'\r'/}"; }
+
+# Active device admins and device/profile owners, one "pkg/component" per line. Only the
+# "Enabled Device Admins" section counts: the rest of the device_policy dump lists launchers,
+# keyboards and vendor-required apps that are not admins.
+admins() {
+  sh_ dumpsys device_policy | awk '
+    /Enabled Device Admins/ { s = 1; next }
+    s && /^  [^ ]/          { s = 0 }
+    s && /^    [A-Za-z0-9_.]+\/[^ ]*:$/ { sub(/^ +/, ""); sub(/:$/, ""); print }
+    s && /ComponentInfo\{/ { match($0, /ComponentInfo\{[^}]+\}/); print substr($0, RSTART + 14, RLENGTH - 15) }'
+  sh_ dpm list-owners | grep -vi '^no owners' || true
+}
 
 valid_pkg() { [[ $1 =~ ^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$ ]]; }
 
@@ -37,6 +52,11 @@ need_device() {
 
 installed() { local l; l=$(sh_ pm list packages -u); grep -qx "package:$1" <<<"$l"; }
 disabled_set() { sh_ pm list packages -d | sed -n 's/^package://p'; }
+first_err() {  # the one line that says why, not the whole Java stack trace
+  local l
+  l=$(grep -m1 -E '^[[:space:]]*[a-zA-Z0-9_.]+(Exception|Error): ' <<<"$1" || grep -m1 -E 'Failure|Error|failed' <<<"$1" || head -1 <<<"$1")
+  sed 's/^[[:space:]]*//' <<<"$l"
+}
 installed_for_user() { local l; l=$(sh_ pm list packages); grep -qx "package:$1" <<<"$l"; }
 
 cmd_snapshot() {
@@ -60,7 +80,7 @@ cmd_snapshot() {
     echo "# Home activity";        sh_ cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME || true
     echo "# Keyboard";             sh_ settings get secure default_input_method
     echo "# Accessibility";        sh_ settings get secure enabled_accessibility_services
-    echo "# Device admins";        sh_ dumpsys device_policy | grep -iE 'admin=|ComponentInfo' || true
+    echo "# Device admins/owners"; admins
   } > "$dir/roles.txt"
   echo "snapshot written to $dir/ ($(wc -l < "$dir/system.txt") system, $(wc -l < "$dir/third-party.txt") third-party, $(wc -l < "$dir/disabled.txt") already disabled)"
 }
@@ -74,7 +94,7 @@ cmd_check() {
             sh_ cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; } 2>/dev/null || true)
   wifi=$(sh_ dumpsys wifi | grep -iE 'creator(name|uid)|lastUpdateName' || true)
   tvin=$(sh_ dumpsys tv_input 2>/dev/null || true)
-  policy=$(sh_ dumpsys device_policy 2>/dev/null || true)
+  policy=$(admins)
   acc=$(sh_ settings get secure enabled_accessibility_services)
   ime=$(sh_ settings get secure default_input_method)
   local rc=0
@@ -82,6 +102,7 @@ cmd_check() {
     valid_pkg "$pkg" || die "not a package name: $pkg"
     echo "== $pkg"
     if ! installed "$pkg"; then echo "   not installed: nothing to do"; continue; fi
+    if ! installed_for_user "$pkg"; then echo "   already removed for user 0: nothing to do"; continue; fi
     local warn=0 deps info usage
     deps=$(grep -E "installer=$pkg\$" <<<"$installers" | sed 's/^package:\([^ ]*\).*/\1/' || true)
     if [[ -n $deps ]]; then
@@ -90,7 +111,7 @@ cmd_check() {
     grep -qF "$pkg" <<<"$home" && { echo "   WARN holds the Home role / is the launcher"; warn=1; }
     grep -qF "$pkg" <<<"$wifi" && { echo "   WARN created or updated a saved Wi-Fi network"; warn=1; }
     grep -qF "$pkg" <<<"$tvin" && { echo "   WARN provides a TV input (HDMI/tuner)"; warn=1; }
-    grep -qF "$pkg" <<<"$policy" && { echo "   WARN device admin / device policy"; warn=1; }
+    grep -qE "(^|[^A-Za-z0-9_.])${pkg//./\\.}/" <<<"$policy" && { echo "   WARN active device admin or device/profile owner"; warn=1; }
     grep -qF "$pkg" <<<"$acc" && { echo "   WARN enabled accessibility service"; warn=1; }
     grep -qF "$pkg" <<<"$ime" && { echo "   WARN current keyboard"; warn=1; }
     info=$(sh_ dumpsys package "$pkg")
@@ -109,20 +130,38 @@ cmd_check() {
 
 cmd_apply() {
   need_device
-  local list=${1:?usage: apply LIST} log out ok=0 fail=0 skip=0
+  local fallback=0
+  [[ ${1:-} == --fallback-uninstall ]] && { fallback=1; shift; }
+  local list=${1:?usage: apply [--fallback-uninstall] LIST} log out ok=0 rem=0 fail=0 skip=0 blocked=0
   log="$list.undo.log"
-  echo "# $(date -Iseconds) apply $list on $(sh_ getprop ro.product.model)" >> "$log"
   load_list "$list"
+  echo "# $(date -Iseconds) apply $list on $(sh_ getprop ro.product.model)" >> "$log"
   for pkg in "${PKGS[@]}"; do
-    if ! installed "$pkg"; then echo "skip  $pkg (not installed)"; skip=$((skip+1)); continue; fi
+    if ! installed "$pkg" || ! installed_for_user "$pkg"; then
+      echo "skip  $pkg (not installed for user 0)"; skip=$((skip+1)); continue
+    fi
     out=$(sh_ pm disable-user --user 0 "$pkg" || true)
     if grep -qiE 'new state: disabled' <<<"$out"; then
-      echo "off   $pkg"; echo "disabled $pkg" >> "$log"; ok=$((ok+1))
-    else
-      echo "FAIL  $pkg: $out"; echo "failed $pkg $out" >> "$log"; fail=$((fail+1))
+      echo "off   $pkg"; echo "disabled $pkg" >> "$log"; ok=$((ok+1)); continue
     fi
+    if grep -qi 'Cannot disable system packages' <<<"$out"; then
+      blocked=$((blocked+1))
+      if [[ $fallback -eq 1 ]]; then
+        out=$(sh_ pm uninstall -k --user 0 "$pkg" || true)
+        if grep -q '^Success' <<<"$out"; then
+          echo "rm    $pkg (removed for user 0, data kept)"; echo "removed-for-user $pkg" >> "$log"; rem=$((rem+1)); continue
+        fi
+      fi
+    fi
+    out=$(first_err "$out")
+    echo "FAIL  $pkg: $out"; echo "failed $pkg: $out" >> "$log"; fail=$((fail+1))
   done
-  echo "disabled $ok, failed $fail, skipped $skip. Now reboot and run: $0 verify $list"
+  echo "disabled $ok, removed for user $rem, failed $fail, skipped $skip."
+  if [[ $blocked -gt 0 && $fallback -eq 0 ]]; then
+    echo "note: this ROM refuses to disable $blocked system app(s) (HyperOS does). Ask the owner, then rerun with"
+    echo "      $0 apply --fallback-uninstall $list   (removes them for user 0; '$0 restore $list' brings them back)"
+  fi
+  echo "Now reboot and run: $0 verify $list"
 }
 
 cmd_verify() {
@@ -132,9 +171,10 @@ cmd_verify() {
   dis=$(disabled_set)
   for pkg in "${PKGS[@]}"; do
     installed "$pkg" || continue
+    installed_for_user "$pkg" || continue   # removed for user 0 counts as off
     grep -qx "$pkg" <<<"$dis" || { echo "ENABLED  $pkg"; bad=$((bad+1)); }
   done
-  [[ $bad -eq 0 ]] && echo "all listed packages are disabled" || { echo "$bad package(s) enabled again"; return 1; }
+  [[ $bad -eq 0 ]] && echo "all listed packages are disabled or removed for user 0" || { echo "$bad package(s) active again"; return 1; }
 }
 
 cmd_restore() {
@@ -146,8 +186,9 @@ cmd_restore() {
       out=$(sh_ cmd package install-existing "$pkg" || true)   # was uninstalled for user 0
       echo "reinst $pkg: $out"
     fi
-    out=$(sh_ pm enable "$pkg" || true)
-    echo "on    $pkg: $out"
+    out=$(sh_ pm default-state --user 0 "$pkg" || true)          # back to the factory state
+    grep -qi 'new state' <<<"$out" || out=$(sh_ pm enable --user 0 "$pkg" || true)   # older Android
+    echo "on    $pkg: $(first_err "$out")"
   done
   echo "done. Reboot and test."
 }
@@ -158,5 +199,5 @@ case ${1:-} in
   apply)    shift; cmd_apply "$@" ;;
   verify)   shift; cmd_verify "$@" ;;
   restore)  shift; cmd_restore "$@" ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
