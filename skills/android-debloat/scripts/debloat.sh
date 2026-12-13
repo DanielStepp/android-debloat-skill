@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Safe Android debloat helper (phones, Android TV / Google TV, Fire TV) over ADB.
+#
+#   debloat.sh snapshot [DIR]      save device info + package lists (do this first)
+#   debloat.sh check PKG...        dependency checks before disabling
+#   debloat.sh apply LIST          disable every package in LIST for user 0, write LIST.undo.log
+#   debloat.sh verify LIST         show which packages in LIST are NOT disabled (e.g. after reboot/update)
+#   debloat.sh restore LIST        re-enable (or re-install for user 0) every package in LIST
+#
+# LIST: one package per line; '#' starts a comment; blank lines ignored.
+# Target device: ANDROID_SERIAL=<serial or ip:port> if more than one is connected.
+set -euo pipefail
+
+die() { echo "error: $*" >&2; exit 2; }
+command -v adb >/dev/null || die "adb not found (install Android platform-tools)"
+
+# adb output, CR stripped; never fails (callers inspect the text). Capture before grepping:
+# 'adb | grep -q' under pipefail would report SIGPIPE as failure.
+sh_() { local out; out=$(adb shell "$@" 2>&1) || true; printf '%s\n' "${out//$'\r'/}"; }
+
+valid_pkg() { [[ $1 =~ ^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$ ]]; }
+
+PKGS=()
+load_list() {  # fills PKGS, aborts on anything that is not a package name
+  [[ -f $1 ]] || die "list not found: $1"
+  mapfile -t PKGS < <(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" | grep -v '^$' || true)
+  [[ ${#PKGS[@]} -gt 0 ]] || die "no packages in $1"
+  local p
+  for p in "${PKGS[@]}"; do valid_pkg "$p" || die "not a package name: '$p' in $1"; done
+}
+
+need_device() {
+  local state
+  state=$(adb get-state 2>/dev/null || true)
+  [[ $state == device ]] || die "no authorized device (adb get-state: '${state:-none}'). Accept the prompt on the device?"
+}
+
+installed() { local l; l=$(sh_ pm list packages -u); grep -qx "package:$1" <<<"$l"; }
+disabled_set() { sh_ pm list packages -d | sed -n 's/^package://p'; }
+installed_for_user() { local l; l=$(sh_ pm list packages); grep -qx "package:$1" <<<"$l"; }
+
+cmd_snapshot() {
+  need_device
+  local model dir
+  model=$(sh_ getprop ro.product.model | tr -c 'A-Za-z0-9_-' '_' | sed 's/_*$//')
+  dir=${1:-debloat-snapshot-${model:-device}-$(date +%Y%m%d-%H%M)}
+  mkdir -p "$dir"
+  {
+    for p in ro.product.manufacturer ro.product.model ro.product.device ro.build.version.release \
+             ro.build.version.sdk ro.build.display.id ro.build.fingerprint; do
+      echo "$p=$(sh_ getprop "$p")"
+    done
+  } > "$dir/device.txt"
+  local f
+  for f in "-s system" "-3 third-party" "-d disabled" "-u all-incl-uninstalled" "-i -u installers"; do
+    sh_ pm list packages ${f% *} | grep '^package:' | sort > "$dir/${f##* }.txt" || true
+  done
+  {
+    echo "# Home role";            sh_ cmd role get-role-holders android.app.role.HOME || true
+    echo "# Home activity";        sh_ cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME || true
+    echo "# Keyboard";             sh_ settings get secure default_input_method
+    echo "# Accessibility";        sh_ settings get secure enabled_accessibility_services
+    echo "# Device admins";        sh_ dumpsys device_policy | grep -iE 'admin=|ComponentInfo' || true
+  } > "$dir/roles.txt"
+  echo "snapshot written to $dir/ ($(wc -l < "$dir/system.txt") system, $(wc -l < "$dir/third-party.txt") third-party, $(wc -l < "$dir/disabled.txt") already disabled)"
+}
+
+cmd_check() {
+  need_device
+  [[ $# -gt 0 ]] || die "usage: check PKG..."
+  local installers home wifi tvin policy acc ime
+  installers=$(sh_ pm list packages -i -u)
+  home=$( { sh_ cmd role get-role-holders android.app.role.HOME; \
+            sh_ cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; } 2>/dev/null || true)
+  wifi=$(sh_ dumpsys wifi | grep -iE 'creator(name|uid)|lastUpdateName' || true)
+  tvin=$(sh_ dumpsys tv_input 2>/dev/null || true)
+  policy=$(sh_ dumpsys device_policy 2>/dev/null || true)
+  acc=$(sh_ settings get secure enabled_accessibility_services)
+  ime=$(sh_ settings get secure default_input_method)
+  local rc=0
+  for pkg in "$@"; do
+    valid_pkg "$pkg" || die "not a package name: $pkg"
+    echo "== $pkg"
+    if ! installed "$pkg"; then echo "   not installed: nothing to do"; continue; fi
+    local warn=0 deps info usage
+    deps=$(grep -E "installer=$pkg\$" <<<"$installers" | sed 's/^package:\([^ ]*\).*/\1/' || true)
+    if [[ -n $deps ]]; then
+      echo "   WARN installer/updater of $(wc -l <<<"$deps") package(s): $(head -5 <<<"$deps" | paste -sd' ')..."; warn=1
+    fi
+    grep -qF "$pkg" <<<"$home" && { echo "   WARN holds the Home role / is the launcher"; warn=1; }
+    grep -qF "$pkg" <<<"$wifi" && { echo "   WARN created or updated a saved Wi-Fi network"; warn=1; }
+    grep -qF "$pkg" <<<"$tvin" && { echo "   WARN provides a TV input (HDMI/tuner)"; warn=1; }
+    grep -qF "$pkg" <<<"$policy" && { echo "   WARN device admin / device policy"; warn=1; }
+    grep -qF "$pkg" <<<"$acc" && { echo "   WARN enabled accessibility service"; warn=1; }
+    grep -qF "$pkg" <<<"$ime" && { echo "   WARN current keyboard"; warn=1; }
+    info=$(sh_ dumpsys package "$pkg")
+    if grep -qE 'sharedUser=|userId=1000\b|appId=1000\b' <<<"$info"; then
+      echo "   WARN shared UID ($(grep -oE 'sharedUser=[^ ]+|userId=1000|appId=1000' <<<"$info" | head -1)): never change its permissions/app-ops"; warn=1
+    fi
+    if grep -qiE 'TV_INPUT_BUTTON|android\.media\.tv\.TvInputService|GLOBAL_BUTTON' <<<"$info"; then
+      echo "   WARN handles remote/TV buttons or is a TV input service"; warn=1
+    fi
+    usage=$(sh_ dumpsys usagestats | grep -F "package=$pkg " | grep -oE 'lastTimeUsed="[^"]+"' | sort | tail -1 || true)
+    [[ -n $usage ]] && echo "   info $usage"
+    if [[ $warn -eq 0 ]]; then echo "   ok: no dependency found (still ask the owner)"; else rc=1; fi
+  done
+  return $rc
+}
+
+cmd_apply() {
+  need_device
+  local list=${1:?usage: apply LIST} log out ok=0 fail=0 skip=0
+  log="$list.undo.log"
+  echo "# $(date -Iseconds) apply $list on $(sh_ getprop ro.product.model)" >> "$log"
+  load_list "$list"
+  for pkg in "${PKGS[@]}"; do
+    if ! installed "$pkg"; then echo "skip  $pkg (not installed)"; skip=$((skip+1)); continue; fi
+    out=$(sh_ pm disable-user --user 0 "$pkg" || true)
+    if grep -qiE 'new state: disabled' <<<"$out"; then
+      echo "off   $pkg"; echo "disabled $pkg" >> "$log"; ok=$((ok+1))
+    else
+      echo "FAIL  $pkg: $out"; echo "failed $pkg $out" >> "$log"; fail=$((fail+1))
+    fi
+  done
+  echo "disabled $ok, failed $fail, skipped $skip. Now reboot and run: $0 verify $list"
+}
+
+cmd_verify() {
+  need_device
+  local list=${1:?usage: verify LIST} dis bad=0
+  load_list "$list"
+  dis=$(disabled_set)
+  for pkg in "${PKGS[@]}"; do
+    installed "$pkg" || continue
+    grep -qx "$pkg" <<<"$dis" || { echo "ENABLED  $pkg"; bad=$((bad+1)); }
+  done
+  [[ $bad -eq 0 ]] && echo "all listed packages are disabled" || { echo "$bad package(s) enabled again"; return 1; }
+}
+
+cmd_restore() {
+  need_device
+  local list=${1:?usage: restore LIST} out
+  load_list "$list"
+  for pkg in "${PKGS[@]}"; do
+    if installed "$pkg" && ! installed_for_user "$pkg"; then
+      out=$(sh_ cmd package install-existing "$pkg" || true)   # was uninstalled for user 0
+      echo "reinst $pkg: $out"
+    fi
+    out=$(sh_ pm enable "$pkg" || true)
+    echo "on    $pkg: $out"
+  done
+  echo "done. Reboot and test."
+}
+
+case ${1:-} in
+  snapshot) shift; cmd_snapshot "$@" ;;
+  check)    shift; cmd_check "$@" ;;
+  apply)    shift; cmd_apply "$@" ;;
+  verify)   shift; cmd_verify "$@" ;;
+  restore)  shift; cmd_restore "$@" ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,19 @@
+{
+  "name": "android-debloat-skill",
+  "owner": { "name": "android-debloat-skill contributors" },
+  "metadata": {
+    "description": "Claude skill: safely debloat Android phones, Android TV and Fire TV over ADB.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "android-debloat",
+      "source": "./",
+      "description": "Safely debloat Android phones, Android TV / Google TV and Fire TV over ADB: snapshot, dependency checks, batch + reboot tests, undo guide, ADB closed afterwards.",
+      "version": "1.0.0",
+      "license": "MIT",
+      "category": "productivity",
+      "keywords": ["android", "adb", "debloat", "android-tv", "fire-tv", "google-tv", "privacy", "bloatware"]
+    }
+  ]
+}

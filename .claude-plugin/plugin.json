@@ -1,0 +1,7 @@
+{
+  "name": "android-debloat",
+  "version": "1.0.0",
+  "description": "Safely debloat Android phones, Android TV / Google TV and Fire TV over ADB without breaking them.",
+  "license": "MIT",
+  "keywords": ["android", "adb", "debloat", "android-tv", "fire-tv", "google-tv", "privacy", "bloatware"]
+}
